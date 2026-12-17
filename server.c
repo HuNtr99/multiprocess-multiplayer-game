@@ -17,8 +17,10 @@
 
 typedef struct {
   // Game state
-  int h_lines[2][3];
-  int v_lines[3][2];
+  // A 2x2 grid of boxes has 3 rows of 2 horizontal lines
+  // and 2 rows of 3 vertical lines (12 lines in total).
+  int h_lines[3][2];
+  int v_lines[2][3];
   char boxes[2][2];
   int scores[3];
 
@@ -53,13 +55,13 @@ typedef struct {
 
 void init_game(SharedGameState *game) {
   // Clear horizontal lines
-  for (int r = 0; r < 2; r++)
-    for (int c = 0; c < 3; c++)
+  for (int r = 0; r < 3; r++)
+    for (int c = 0; c < 2; c++)
       game->h_lines[r][c] = 0;
 
   // Clear vertical lines
-  for (int r = 0; r < 3; r++)
-    for (int c = 0; c < 2; c++)
+  for (int r = 0; r < 2; r++)
+    for (int c = 0; c < 3; c++)
       game->v_lines[r][c] = 0;
 
   // Clear boxes
@@ -76,14 +78,14 @@ void broadcast_board(SharedGameState *game) {
   char msg[256];
   int offset = sprintf(msg, "BOARD:");
 
-  // Horizontal lines (2×3 = 6 bytes)
-  for (int r = 0; r < 2; r++)
-    for (int c = 0; c < 3; c++)
-      msg[offset++] = game->h_lines[r][c] ? '1' : '0';
-
-  // Vertical lines (3×2 = 6 bytes)
+  // Horizontal lines (3×2 = 6 bytes)
   for (int r = 0; r < 3; r++)
     for (int c = 0; c < 2; c++)
+      msg[offset++] = game->h_lines[r][c] ? '1' : '0';
+
+  // Vertical lines (2×3 = 6 bytes)
+  for (int r = 0; r < 2; r++)
+    for (int c = 0; c < 3; c++)
       msg[offset++] = game->v_lines[r][c] ? '1' : '0';
 
   // Boxes (2×2 = 4 bytes)
@@ -115,8 +117,8 @@ void send_prompt(SharedGameState *game) {
 /* ----------------------------- Line Number Conversion ----------------------------- */
 
 // Convert line number (1-12) to line type and coordinates
-// Lines 1-6: Horizontal (h_lines[0-1][0-2])
-// Lines 7-12: Vertical (v_lines[0-2][0-1])
+// Lines 1-6: Horizontal (h_lines[0-2][0-1])
+// Lines 7-12: Vertical (v_lines[0-1][0-2])
 // Returns: 0 if invalid, 1 if valid horizontal, 2 if valid vertical
 int line_number_to_coords(int line_num, int *r, int *c) {
   if (line_num < 1 || line_num > 12)
@@ -124,14 +126,14 @@ int line_number_to_coords(int line_num, int *r, int *c) {
 
   if (line_num <= 6) {
     // Horizontal lines (1-6)
-    *r = (line_num - 1) / 3;
-    *c = (line_num - 1) % 3;
+    *r = (line_num - 1) / 2;
+    *c = (line_num - 1) % 2;
     return 1;
   } else {
     // Vertical lines (7-12)
     int v_idx = line_num - 7;
-    *r = v_idx / 2;
-    *c = v_idx % 2;
+    *r = v_idx / 3;
+    *c = v_idx % 3;
     return 2;
   }
 }
@@ -198,7 +200,8 @@ int find_winner(SharedGameState *game) {
 /* ----------------------------- Shared Memory Setup ----------------------------- */
 
 SharedGameState *setup_shared_memory() {
-  // Create shared memory segment
+  // Remove a segment left behind by a crashed run, then create a new one
+  shm_unlink("/dotsboxes_game");
   int shm_fd = shm_open("/dotsboxes_game", O_CREAT | O_RDWR, 0666);
   if (shm_fd < 0) {
     perror("shm_open");
@@ -254,7 +257,9 @@ void *logger_thread(void *arg) {
 
   while (1) {
     // Wait for log messages
-    sem_wait(&shared->log_sem);
+    // (unnamed semaphores are not supported on macOS, so fall back to polling)
+    if (sem_wait(&shared->log_sem) != 0)
+      usleep(50000);
 
     // Lock queue
     pthread_mutex_lock(&shared->log_mutex);
@@ -320,6 +325,8 @@ void *scheduler_thread(void *arg) {
 
       if (attempts >= 3) {
         shared->game_over = 1; // All disconnected
+      } else if (attempts > 0) {
+        send_prompt(shared); // Tell the next active player it is their turn
       }
     }
 
@@ -332,40 +339,57 @@ void *scheduler_thread(void *arg) {
 
 /* ----------------------------- Persistence ----------------------------- */
 
-void load_scores(SharedGameState *shared) {
+#define MAX_SAVED_PLAYERS 100
+
+// Look up a returning player's total wins by name (0 if not found)
+int load_wins(const char *player) {
   FILE *file = fopen("scores.txt", "r");
+  if (!file)
+    return 0;
 
-  if (!file) {
-    printf("scores.txt not found - creating new\n");
-    for (int i = 0; i < 3; i++) {
-      shared->total_wins[i] = 0;
-    }
-    return;
-  }
-
-  char line[100];
-  int idx = 0;
-  while (fgets(line, sizeof(line), file) && idx < 3) {
-    char name[50];
-    int wins;
-    if (sscanf(line, "%[^:]:%d", name, &wins) == 2) {
-      strcpy(shared->names[idx], name);
-      shared->total_wins[idx] = wins;
-      idx++;
-    }
-  }
+  char line[100], name[50];
+  int wins, result = 0;
+  while (fgets(line, sizeof(line), file))
+    if (sscanf(line, "%49[^:]:%d", name, &wins) == 2 &&
+        strcmp(name, player) == 0)
+      result = wins;
 
   fclose(file);
+  return result;
 }
 
+// Update the current players in scores.txt and keep everyone else's record
 void save_scores(SharedGameState *shared) {
   pthread_mutex_lock(&shared->score_mutex);
 
-  FILE *file = fopen("scores.txt", "w");
+  char names[MAX_SAVED_PLAYERS][50];
+  int wins[MAX_SAVED_PLAYERS];
+  int count = 0;
+
+  FILE *file = fopen("scores.txt", "r");
   if (file) {
-    for (int i = 0; i < 3; i++) {
-      fprintf(file, "%s:%d\n", shared->names[i], shared->total_wins[i]);
-    }
+    char line[100];
+    while (count < MAX_SAVED_PLAYERS - 3 && fgets(line, sizeof(line), file))
+      if (sscanf(line, "%49[^:]:%d", names[count], &wins[count]) == 2)
+        count++;
+    fclose(file);
+  }
+
+  for (int i = 0; i < 3; i++) {
+    if (shared->names[i][0] == '\0')
+      continue;
+    int j = 0;
+    while (j < count && strcmp(names[j], shared->names[i]) != 0)
+      j++;
+    if (j == count)
+      strcpy(names[count++], shared->names[i]);
+    wins[j] = shared->total_wins[i];
+  }
+
+  file = fopen("scores.txt", "w");
+  if (file) {
+    for (int i = 0; i < count; i++)
+      fprintf(file, "%s:%d\n", names[i], wins[i]);
     fclose(file);
   }
 
@@ -392,10 +416,16 @@ void sigchld_handler(int sig) {
 }
 
 SharedGameState *global_shared = NULL; // For signal handler
+pid_t child_pids[3] = {0};
 
 void sigint_handler(int sig) {
   (void)sig; // Suppress unused parameter warning
   printf("\nShutting down server...\n");
+
+  // Stop the player processes first, so only this process saves the scores
+  for (int i = 0; i < 3; i++)
+    if (child_pids[i] > 0)
+      kill(child_pids[i], SIGTERM);
 
   if (global_shared) {
     save_scores(global_shared);
@@ -404,6 +434,62 @@ void sigint_handler(int sig) {
   }
 
   exit(0);
+}
+
+/* ----------------------------- Moves ----------------------------- */
+
+// Announce the result and record the win. Caller must hold game_mutex.
+void finish_game(SharedGameState *shared) {
+  char msg[64];
+  int w = find_winner(shared);
+
+  if (w != -1) {
+    snprintf(msg, sizeof(msg), "WINNER:%s\n", shared->names[w]);
+    add_log_message(shared, "Game ended - Winner: %s", shared->names[w]);
+    update_winner_score(shared, w);
+  } else {
+    snprintf(msg, sizeof(msg), "DRAW\n");
+    add_log_message(shared, "Game ended - Draw");
+  }
+
+  for (int i = 0; i < 3; i++)
+    send(shared->client_sockets[i], msg, strlen(msg), 0);
+
+  shared->game_over = 1;
+}
+
+// Apply a move. Returns 1 if it was accepted, 0 if it was invalid.
+int apply_move(SharedGameState *shared, int player_idx, int line_num) {
+  int r, c;
+  int line_type = line_number_to_coords(line_num, &r, &c);
+  if (line_type == 0)
+    return 0;
+
+  pthread_mutex_lock(&shared->game_mutex);
+
+  int *line = (line_type == 1) ? &shared->h_lines[r][c] : &shared->v_lines[r][c];
+  if (*line) { // Already drawn
+    pthread_mutex_unlock(&shared->game_mutex);
+    return 0;
+  }
+
+  *line = 1;
+  check_and_score_boxes(shared, player_idx);
+  add_log_message(shared, "Player %s drew line %d", shared->names[player_idx],
+                  line_num);
+  broadcast_board(shared);
+
+  if (check_game_over(shared)) {
+    finish_game(shared);
+  } else {
+    do {
+      shared->current_player = (shared->current_player + 1) % 3;
+    } while (!shared->active[shared->current_player]);
+    send_prompt(shared);
+  }
+
+  pthread_mutex_unlock(&shared->game_mutex);
+  return 1;
 }
 
 /* ----------------------------- Client Handler (Child Process) ----------------------------- */
@@ -415,14 +501,7 @@ void handle_client(SharedGameState *shared, int player_idx) {
     // Check if it's my turn
     pthread_mutex_lock(&shared->game_mutex);
     int my_turn = (shared->current_player == player_idx && !shared->game_over);
-    int game_ended = shared->game_over;
     pthread_mutex_unlock(&shared->game_mutex);
-
-    if (game_ended) {
-      // Wait for new game
-      sleep(1);
-      continue;
-    }
 
     if (!my_turn) {
       usleep(100000); // 100ms
@@ -431,7 +510,7 @@ void handle_client(SharedGameState *shared, int player_idx) {
 
     // It's my turn - read move
     char buffer[256] = {0};
-    int val = read(sock, buffer, 256);
+    int val = read(sock, buffer, sizeof(buffer) - 1);
 
     if (val <= 0) {
       pthread_mutex_lock(&shared->game_mutex);
@@ -442,184 +521,9 @@ void handle_client(SharedGameState *shared, int player_idx) {
       break;
     }
 
-    // Parse move
-    if (strncmp(buffer, "MOVE:", 5) == 0 && buffer[5] >= '0' &&
-        buffer[5] <= '9') {
-      int line_num = atoi(buffer + 5);
-      int r, c;
-      int line_type = line_number_to_coords(line_num, &r, &c);
-
-      if (line_type == 0) {
-        send(sock, "INVALID\n", 8, 0);
-        continue;
-      }
-
-      // Lock and process move
-      pthread_mutex_lock(&shared->game_mutex);
-
-      // Process horizontal line
-      if (line_type == 1) {
-        if (shared->h_lines[r][c]) {
-          pthread_mutex_unlock(&shared->game_mutex);
-          send(sock, "INVALID\n", 8, 0);
-          continue;
-        }
-
-        shared->h_lines[r][c] = 1;
-        check_and_score_boxes(shared, player_idx);
-        add_log_message(shared, "Player %s drew horizontal line %d",
-                        shared->names[player_idx], line_num);
-
-        if (check_game_over(shared)) {
-          int w = find_winner(shared);
-
-          if (w != -1) {
-            char msg[64];
-            sprintf(msg, "WINNER:%s\n", shared->names[w]);
-            for (int i = 0; i < 3; i++)
-              send(shared->client_sockets[i], msg, strlen(msg), 0);
-
-            add_log_message(shared, "Game ended - Winner: %s",
-                            shared->names[w]);
-            update_winner_score(shared, w);
-          } else {
-            for (int i = 0; i < 3; i++)
-              send(shared->client_sockets[i], "DRAW\n", 5, 0);
-
-            add_log_message(shared, "Game ended - Draw");
-          }
-
-          shared->game_over = 1;
-        } else {
-          shared->current_player = (shared->current_player + 1) % 3;
-        }
-      }
-      // Process vertical line
-      else if (line_type == 2) {
-        if (shared->v_lines[r][c]) {
-          pthread_mutex_unlock(&shared->game_mutex);
-          send(sock, "INVALID\n", 8, 0);
-          continue;
-        }
-
-        shared->v_lines[r][c] = 1;
-        check_and_score_boxes(shared, player_idx);
-        add_log_message(shared, "Player %s drew vertical line %d",
-                        shared->names[player_idx], line_num);
-
-        if (check_game_over(shared)) {
-          int w = find_winner(shared);
-
-          if (w != -1) {
-            char msg[64];
-            sprintf(msg, "WINNER:%s\n", shared->names[w]);
-            for (int i = 0; i < 3; i++)
-              send(shared->client_sockets[i], msg, strlen(msg), 0);
-
-            add_log_message(shared, "Game ended - Winner: %s",
-                            shared->names[w]);
-            update_winner_score(shared, w);
-          } else {
-            for (int i = 0; i < 3; i++)
-              send(shared->client_sockets[i], "DRAW\n", 5, 0);
-
-            add_log_message(shared, "Game ended - Draw");
-          }
-
-          shared->game_over = 1;
-        } else {
-          shared->current_player = (shared->current_player + 1) % 3;
-        }
-      }
-
-      pthread_mutex_unlock(&shared->game_mutex);
-      broadcast_board(shared);
-      send_prompt(shared);
-    }
-    // Backward compatibility: MOVE:H r c
-    else if (strncmp(buffer, "MOVE:H ", 7) == 0) {
-      int r, c;
-      if (sscanf(buffer + 7, "%d %d", &r, &c) != 2) {
-        send(sock, "INVALID\n", 8, 0);
-        continue;
-      }
-
-      pthread_mutex_lock(&shared->game_mutex);
-
-      if (r < 0 || r > 1 || c < 0 || c > 2 || shared->h_lines[r][c]) {
-        pthread_mutex_unlock(&shared->game_mutex);
-        send(sock, "INVALID\n", 8, 0);
-        continue;
-      }
-
-      shared->h_lines[r][c] = 1;
-      check_and_score_boxes(shared, player_idx);
-      add_log_message(shared, "Player %s drew horizontal line at (%d,%d)",
-                      shared->names[player_idx], r, c);
-
-      if (check_game_over(shared)) {
-        int w = find_winner(shared);
-        if (w != -1) {
-          char msg[64];
-          sprintf(msg, "WINNER:%s\n", shared->names[w]);
-          for (int i = 0; i < 3; i++)
-            send(shared->client_sockets[i], msg, strlen(msg), 0);
-          update_winner_score(shared, w);
-        } else {
-          for (int i = 0; i < 3; i++)
-            send(shared->client_sockets[i], "DRAW\n", 5, 0);
-        }
-        shared->game_over = 1;
-      } else {
-        shared->current_player = (shared->current_player + 1) % 3;
-      }
-
-      pthread_mutex_unlock(&shared->game_mutex);
-      broadcast_board(shared);
-      send_prompt(shared);
-    }
-    // Backward compatibility: MOVE:V r c
-    else if (strncmp(buffer, "MOVE:V ", 7) == 0) {
-      int r, c;
-      if (sscanf(buffer + 7, "%d %d", &r, &c) != 2) {
-        send(sock, "INVALID\n", 8, 0);
-        continue;
-      }
-
-      pthread_mutex_lock(&shared->game_mutex);
-
-      if (r < 0 || r > 2 || c < 0 || c > 1 || shared->v_lines[r][c]) {
-        pthread_mutex_unlock(&shared->game_mutex);
-        send(sock, "INVALID\n", 8, 0);
-        continue;
-      }
-
-      shared->v_lines[r][c] = 1;
-      check_and_score_boxes(shared, player_idx);
-      add_log_message(shared, "Player %s drew vertical line at (%d,%d)",
-                      shared->names[player_idx], r, c);
-
-      if (check_game_over(shared)) {
-        int w = find_winner(shared);
-        if (w != -1) {
-          char msg[64];
-          sprintf(msg, "WINNER:%s\n", shared->names[w]);
-          for (int i = 0; i < 3; i++)
-            send(shared->client_sockets[i], msg, strlen(msg), 0);
-          update_winner_score(shared, w);
-        } else {
-          for (int i = 0; i < 3; i++)
-            send(shared->client_sockets[i], "DRAW\n", 5, 0);
-        }
-        shared->game_over = 1;
-      } else {
-        shared->current_player = (shared->current_player + 1) % 3;
-      }
-
-      pthread_mutex_unlock(&shared->game_mutex);
-      broadcast_board(shared);
-      send_prompt(shared);
-    }
+    if (strncmp(buffer, "MOVE:", 5) != 0 ||
+        !apply_move(shared, player_idx, atoi(buffer + 5)))
+      send(sock, "INVALID\n", 8, 0);
   }
 
   close(sock);
@@ -640,25 +544,23 @@ int main() {
   /* 2. Setup signal handlers */
   signal(SIGCHLD, sigchld_handler);
   signal(SIGINT, sigint_handler);
+  signal(SIGPIPE, SIG_IGN); // A closed client must not kill the server
 
-  /* 3. Load scores */
-  load_scores(shared);
-
-  /* 4. Create threads */
+  /* 3. Create threads */
   pthread_t logger_tid, scheduler_tid;
   pthread_create(&logger_tid, NULL, logger_thread, shared);
   pthread_create(&scheduler_tid, NULL, scheduler_thread, shared);
 
   add_log_message(shared, "Server started");
 
-  /* 5. Create socket */
+  /* 4. Create socket */
   server_fd = socket(AF_INET, SOCK_STREAM, 0);
   if (server_fd < 0) {
     perror("socket");
     exit(1);
   }
 
-  /* 6. Bind */
+  /* 5. Bind */
   address.sin_family = AF_INET;
   address.sin_addr.s_addr = INADDR_ANY;
   address.sin_port = htons(PORT);
@@ -671,7 +573,7 @@ int main() {
     exit(1);
   }
 
-  /* 7. Listen */
+  /* 6. Listen */
   if (listen(server_fd, 3) < 0) {
     perror("listen");
     exit(1);
@@ -680,7 +582,8 @@ int main() {
   printf("Server listening on port %d...\n", PORT);
   add_log_message(shared, "Server listening on port %d", PORT);
 
-  /* 8. Accept three clients and FORK for each */
+  /* 7. Accept all three clients first. A child only inherits sockets that
+   * exist when it is forked, and every child has to message every player. */
   for (int i = 0; i < 3; i++) {
     printf("Waiting for Player %d...\n", i + 1);
 
@@ -694,10 +597,14 @@ int main() {
 
     /* Read player name */
     char buffer[256] = {0};
-    read(shared->client_sockets[i], buffer, 256);
+    if (read(shared->client_sockets[i], buffer, sizeof(buffer) - 1) <= 0)
+      printf("Player %d sent no name\n", i + 1);
 
     if (strncmp(buffer, "NAME:", 5) == 0) {
-      strcpy(shared->names[i], buffer + 5);
+      // Keep the first line only. ':' separates fields in scores.txt.
+      buffer[5 + strcspn(buffer + 5, "\r\n:")] = '\0';
+      snprintf(shared->names[i], sizeof(shared->names[i]), "%.49s", buffer + 5);
+      shared->total_wins[i] = load_wins(shared->names[i]);
       printf("Player %d connected: %s\n", i + 1, shared->names[i]);
       add_log_message(shared, "Player %s connected", shared->names[i]);
     }
@@ -710,7 +617,11 @@ int main() {
     sprintf(symbol_msg, "SYMBOL:%c\n", shared->symbols[i]);
     send(shared->client_sockets[i], symbol_msg, strlen(symbol_msg), 0);
 
-    /* FORK - Create child process for this client */
+  }
+
+  /* 8. FORK one child process per client */
+  for (int i = 0; i < 3; i++) {
+    fflush(stdout);
     pid_t pid = fork();
 
     if (pid < 0) {
@@ -720,12 +631,14 @@ int main() {
 
     if (pid == 0) {
       /* CHILD PROCESS - Handle this client */
+      signal(SIGINT, SIG_DFL); // The parent does the clean shutdown
       close(server_fd); // Child doesn't need listening socket
       handle_client(shared, i);
       exit(0);
     }
 
-    /* PARENT PROCESS - Continue to accept next client */
+    /* PARENT PROCESS - Continue with the next client */
+    child_pids[i] = pid;
   }
 
   printf("All 3 players connected. Starting games...\n");
@@ -734,17 +647,23 @@ int main() {
   /* 9. Game loop (in parent) */
   while (1) {
     pthread_mutex_lock(&shared->game_mutex);
+    if (!shared->active[0] && !shared->active[1] && !shared->active[2]) {
+      pthread_mutex_unlock(&shared->game_mutex);
+      printf("All players left. Server stopped.\n");
+      break;
+    }
     shared->game_count++;
     printf("Starting game #%d...\n", shared->game_count);
     add_log_message(shared, "=== Game #%d Started ===", shared->game_count);
 
     init_game(shared);
     shared->current_player = 0;
+    while (!shared->active[shared->current_player])
+      shared->current_player++;
     shared->game_over = 0;
-    pthread_mutex_unlock(&shared->game_mutex);
-
     broadcast_board(shared);
     send_prompt(shared);
+    pthread_mutex_unlock(&shared->game_mutex);
 
     /* Wait for game to finish */
     while (1) {
@@ -762,7 +681,8 @@ int main() {
     sleep(5); // Pause between games
   }
 
-  /* Cleanup (never reached in infinite loop, but good practice) */
+  /* 10. Cleanup */
+  save_scores(shared);
   close(server_fd);
   munmap(shared, sizeof(SharedGameState));
   shm_unlink("/dotsboxes_game");

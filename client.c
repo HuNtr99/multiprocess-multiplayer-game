@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/select.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -12,103 +13,47 @@ typedef struct {
   char my_symbol;
 
   // Dots & Boxes game state
-  int h_lines[2][3]; // Horizontal lines: 2 rows × 3 cols
-  int v_lines[3][2]; // Vertical lines: 3 rows × 2 cols
+  int h_lines[3][2]; // Horizontal lines: 3 rows × 2 cols
+  int v_lines[2][3]; // Vertical lines: 2 rows × 3 cols
   char boxes[2][2];  // Box ownership: 2×2 grid
   int scores[3];     // Scores for all 3 players
 } ClientState;
 
-void display_board(ClientState *state) {
-  printf("\n");
-  printf("┌─────────────────────────────────────────┐\n");
-  printf("│           DOTS & BOXES                  │\n");
-  printf("├─────────────────────────────────────────┤\n");
-  printf("│ Scores:  A:%d   B:%d   C:%d            │\n", 
-         state->scores[0], state->scores[1], state->scores[2]);
-  printf("└─────────────────────────────────────────┘\n\n");
+// Print one row of dots. Undrawn lines show their number.
+static void print_h_row(ClientState *state, int r) {
+  printf("    ");
+  for (int c = 0; c < 2; c++) {
+    if (state->h_lines[r][c])
+      printf("•─────");
+    else
+      printf("•  %d  ", r * 2 + c + 1);
+  }
+  printf("•\n");
+}
 
-  // Line numbering:
-  // Horizontal: 1-6 (h_lines[0-1][0-2])
-  // Vertical: 7-12 (v_lines[0-2][0-1])
-  
-  // Row 0 (top row) - horizontal line numbers
-  printf("      ");
+// Print one row of boxes with the vertical lines between them
+static void print_box_row(ClientState *state, int r) {
+  printf("   ");
   for (int c = 0; c < 3; c++) {
-    int line_num = c + 1;  // Lines 1-3
-    if (state->h_lines[0][c])
-      printf("     ");
+    if (state->v_lines[r][c])
+      printf(" │ ");
     else
-      printf("  %d  ", line_num);
+      printf("%2d ", 7 + r * 3 + c);
+    if (c < 2)
+      printf(" %c ", state->boxes[r][c]);
   }
   printf("\n");
-  
-  // Top dots row
-  printf("   •───•───•───•\n");
-  
-  // Middle rows with vertical lines and boxes
+}
+
+void display_board(ClientState *state) {
+  printf("\n=== DOTS & BOXES ===   Scores  A:%d  B:%d  C:%d\n\n",
+         state->scores[0], state->scores[1], state->scores[2]);
   for (int r = 0; r < 2; r++) {
-    // Vertical line numbers and boxes
-    int v_num1 = 7 + r * 2;    // Left vertical: 7, 9, 11
-    int v_num2 = v_num1 + 1;   // Right vertical: 8, 10, 12
-    
-    // Row with box content
-    printf(" %d ", state->v_lines[r][0] ? ' ' : v_num1);
-    printf("│ %c ", state->boxes[r][0] == ' ' ? ' ' : state->boxes[r][0]);
-    printf("│ %c ", state->boxes[r][1] == ' ' ? ' ' : state->boxes[r][1]);
-    printf("│ %d ", state->v_lines[r][1] ? ' ' : v_num2);
-    printf("\n");
-    
-    // Horizontal line between boxes (shows line numbers for gap)
-    printf("   ");
-    for (int c = 0; c < 3; c++) {
-      int h_num = 4 + r * 3 + c;  // Lines 4-6 for row 1
-      if (state->h_lines[r][c])
-        printf("│   ");
-      else
-        printf("│ %d ", h_num);
-    }
-    printf("│\n");
-    
-    // Horizontal connector line
-    printf("   ");
-    for (int c = 0; c < 3; c++) {
-      if (state->h_lines[r + 1][c])
-        printf("│   ");
-      else
-        printf("├───");
-    }
-    printf("│\n");
+    print_h_row(state, r);
+    print_box_row(state, r);
   }
-  
-  // Bottom row (last boxes)
-  printf(" %d ", state->v_lines[2][0] ? ' ' : 11);
-  printf("│ %c ", state->boxes[1][0] == ' ' ? ' ' : state->boxes[1][0]);
-  printf("│ %c ", state->boxes[1][1] == ' ' ? ' ' : state->boxes[1][1]);
-  printf("│ %d ", state->v_lines[2][1] ? ' ' : 12);
-  printf("\n");
-  
-  // Bottom dots row
-  printf("   •───•───•───•\n");
-  
-  // Bottom horizontal line numbers
-  printf("      ");
-  for (int c = 0; c < 3; c++) {
-    int line_num = c + 4;  // Lines 4-6
-    if (state->h_lines[1][c])
-      printf("     ");
-    else
-      printf("  %d  ", line_num);
-  }
-  printf("\n\n");
-  
-  // Legend
-  printf("┌─────────────────────────────────────────────┐\n");
-  printf("│ LINE NUMBER REFERENCE:                     │\n");
-  printf("├─────────────────────────────────────────────┤\n");
-  printf("│   TOP horizontal:  1   2   3                │\n");
-  printf("│   LEFT vertical:  7 8   9 10  11 12 RIGHT    │\n");
-  printf("│   BOTTOM horizontal: 4   5   6               │\n");
-  printf("└─────────────────────────────────────────────┘\n\n");
+  print_h_row(state, 2);
+  printf("\nA number is a free line. A letter is the owner of a box.\n");
 }
 
 int main() {
@@ -148,12 +93,12 @@ int main() {
   send(sock, msg, strlen(msg), 0);
 
   /* Initialize local game state */
-  for (int r = 0; r < 2; r++)
-    for (int c = 0; c < 3; c++)
-      state.h_lines[r][c] = 0;
-
   for (int r = 0; r < 3; r++)
     for (int c = 0; c < 2; c++)
+      state.h_lines[r][c] = 0;
+
+  for (int r = 0; r < 2; r++)
+    for (int c = 0; c < 3; c++)
       state.v_lines[r][c] = 0;
 
   for (int r = 0; r < 2; r++)
@@ -213,13 +158,13 @@ int main() {
           char *data = msg_ptr + 6;
           
           // Parse horizontal lines (6 bytes)
-          for (int r = 0, idx = 0; r < 2; r++)
-            for (int c = 0; c < 3; c++)
+          for (int r = 0, idx = 0; r < 3; r++)
+            for (int c = 0; c < 2; c++)
               state.h_lines[r][c] = (data[idx++] == '1');
           
           // Parse vertical lines (6 bytes)
-          for (int r = 0, idx = 6; r < 3; r++)
-            for (int c = 0; c < 2; c++)
+          for (int r = 0, idx = 6; r < 2; r++)
+            for (int c = 0; c < 3; c++)
               state.v_lines[r][c] = (data[idx++] == '1');
           
           // Parse boxes (4 bytes)
@@ -303,6 +248,8 @@ int main() {
           printf("Invalid number! Enter 1-12: ");
           fflush(stdout);
         }
+      } else {
+        break; // Input closed
       }
     }
   }

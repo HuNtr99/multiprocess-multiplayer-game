@@ -1,37 +1,74 @@
-# Concurrent Multiplayer Dots-and-Boxes Game
+# Concurrent Multiplayer Dots and Boxes
 
-A 3-player networked **Dots-and-Boxes** terminal game implemented in **C**, demonstrating operating systems concepts including POSIX Inter-Process Communication (IPC), shared memory, process synchronization, and socket programming.
+A Dots and Boxes game in C for three players. Each player connects to the server over TCP from their own terminal.
 
----
+The project shows operating system concepts in practice: processes, threads, shared memory, locks, signals and sockets.
 
-## 🌟 Operating System Concepts Demonstrated
+## How it works
 
-1. **Network Sockets (TCP/IP):** Multi-client network architecture communicating over port 8080.
-2. **POSIX Shared Memory (`mmap` / `sys/mman.h`):** Process-shared game state (`SharedGameState`) mapped across processes.
-3. **Synchronization & Concurrency:**
-   - **Process-shared Mutexes (`pthread_mutex_t`):** Mutex protection for game state, score updates, and thread-safe logging.
-   - **POSIX Semaphores (`sem_t`):** Coordinated producer-consumer logging queue.
-4. **Process Management:** Handled signals (`SIGINT`, `SIGCHLD`) and process lifecycle management (`fork`, `wait`).
-5. **Colorized Terminal UI:** ANSI escape code rendering for game board, turn indicators, and real-time scoreboard.
+| Part | Use in the game |
+| :--- | :--- |
+| `fork` | The server runs one child process per player |
+| `shm_open` + `mmap` | All processes share one game state |
+| Process-shared mutexes | Protect the game state, the log queue and the score file |
+| Semaphore + logger thread | Game events are queued and written to `game.log` |
+| Scheduler thread | Skips players who have left |
+| Signals | `SIGCHLD` cleans up child processes. `SIGINT` saves the scores and stops the server |
+| TCP sockets | Text messages between server and clients on port 8080 |
 
----
+The server accepts all three players before it forks, because a child process only inherits the sockets that are already open.
 
-## 🎮 How to Play
+## Requirements
 
-### 1. Compile
+- Linux, or Windows with WSL
+- `gcc` and `make`
+- Python 3, for the test only
+
+On macOS the logger polls instead of using the semaphore, because macOS does not support unnamed semaphores. The game has been tested on Linux only.
+
+## Run
+
 ```bash
 make
-```
-
-### 2. Start Game Server
-```bash
 ./server
 ```
 
-### 3. Connect 3 Players
-Open 3 separate terminal tabs/windows and in each run:
+Then open three more terminals and run this in each one:
+
 ```bash
 ./client
 ```
 
-Enter player names and take turns completing boxes on the grid!
+The client connects to `127.0.0.1`, so all players use the same computer.
+
+## Rules
+
+```
+    •─────•  2  •
+    │     8     9
+    •  3  •  4  •
+   10    11    12
+    •  5  •  6  •
+```
+
+- Type the number of a free line to draw it.
+- Drawing the last side of a box wins the box.
+- The turn always passes to the next player, also after winning a box.
+- The player with the most boxes wins. A tie for the most boxes is a draw.
+- Total wins are kept by player name in `scores.txt`.
+
+## Test
+
+```bash
+make test
+```
+
+This starts the server and plays two full games with scripted clients. In the second game, one player leaves.
+
+## Files
+
+| File | Content |
+| :--- | :--- |
+| `server.c` | Server, game rules, shared memory, logging |
+| `client.c` | Terminal client and board display |
+| `tests/play_test.py` | End-to-end test |
