@@ -2,7 +2,7 @@
 
 A Dots and Boxes game in C for three players. Each player connects to the server over TCP from their own terminal.
 
-The project shows operating system concepts in practice: processes, threads, shared memory, locks, signals and sockets.
+The project shows operating system concepts in practice: processes, threads, shared memory, locks, signals and sockets. It was a team project for the Operating Systems course at Multimedia University.
 
 ## How it works
 
